@@ -1,0 +1,105 @@
+name: Merge Dependabot libraries
+
+on:
+  workflow_run:
+    workflows: [Security]
+    branches: ['dependabot/go_modules/**']
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  merge:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.path == '.github/workflows/security.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      pull-requests: read
+      statuses: read
+    steps:
+      # This job has write access. Never check out PR code or load PR artifacts.
+      - name: Verify the signed update and merge only the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: ruby {0}
+        run: |
+          require 'json'
+          require 'yaml'
+          require 'open3'
+
+          def gh(*args)
+            output, status = Open3.capture2('gh', *args)
+            abort 'GitHub request failed' unless status.success?
+            JSON.parse(output)
+          end
+
+          def leave(reason)
+            puts "Leaving for review: #{reason}"
+            exit 0
+          end
+
+          run = JSON.parse(File.read(ENV.fetch('GITHUB_EVENT_PATH'))).fetch('workflow_run')
+          sha = run.fetch('head_sha')
+          branch = run.fetch('head_branch')
+          repo = "repos/#{ENV.fetch('GH_REPO')}"
+          prs = gh('api', "#{repo}/pulls", '-X', 'GET', '-f', 'base=main',
+                   '-f', "head=#{ENV.fetch('GH_REPO').split('/').first}:#{branch}")
+          leave('no matching open PR') unless prs.size == 1
+          pr = prs.first
+          leave('unexpected PR') unless pr.dig('user', 'login') == 'dependabot[bot]' &&
+            pr.dig('head', 'repo', 'full_name') == ENV.fetch('GH_REPO') &&
+            pr.dig('head', 'sha') == sha && !pr['draft']
+
+          path = "#{repo}/pulls/#{pr.fetch('number')}"
+          commit = gh('api', "#{repo}/commits/#{sha}")
+          leave('expected a verified Dependabot commit') unless
+            commit['sha'] == sha && commit.dig('author', 'login') == 'dependabot[bot]' &&
+            commit.dig('commit', 'verification', 'verified') && commit.fetch('parents').size == 1
+
+          # Check every member of grouped updates, not just the PR title.
+          metadata = commit.dig('commit', 'message')[/^---\n(updated-dependencies:\n.*?)^\.\.\.$/m, 1]
+          updates = YAML.safe_load(metadata || '') || {}
+          deps = updates['updated-dependencies']
+          allowed = %w[version-update:semver-patch version-update:semver-minor]
+          leave('major or unknown update') unless deps.is_a?(Array) && !deps.empty? &&
+            deps.all? { |d| allowed.include?(d['update-type']) }
+
+          files = commit.fetch('files')
+          leave('unexpected file changes') unless !files.empty? && files.all? { |f|
+            f['status'] == 'modified' && %w[go.mod go.sum].include?(f['filename'])
+          }
+
+          # Wait for any additional checks. Fail closed on missing or skipped checks.
+          60.times do
+            state = gh('pr', 'view', pr.fetch('number').to_s, '--json',
+                       'state,isDraft,baseRefName,headRefOid,reviewDecision,mergeStateStatus,statusCheckRollup')
+            leave('PR changed') unless state['state'] == 'OPEN' && !state['isDraft'] &&
+              state['baseRefName'] == 'main' && state['headRefOid'] == sha
+            leave('review required') unless ['', 'APPROVED'].include?(state['reviewDecision'])
+            checks = state.fetch('statusCheckRollup')
+            tested = checks.any? { |c| c['name'] == 'govulncheck' &&
+              c['detailsUrl'].to_s.include?("/actions/runs/#{run.fetch('id')}/") }
+            green = checks.all? { |c| (c['conclusion'] || c['state']) == 'SUCCESS' }
+            if tested && green && state['mergeStateStatus'] == 'CLEAN'
+              main = gh('api', "#{repo}/git/ref/heads/main").dig('object', 'sha')
+              leave('rebase needed') unless commit['parents'].first['sha'] == main
+              result = gh('api', "#{path}/merge", '-X', 'PUT', '-f', "sha=#{sha}", '-f', 'merge_method=merge')
+              abort 'Merge declined' unless result['merged']
+              puts "Merged PR ##{pr['number']} at #{result['sha']}"
+              exit 0
+            end
+            leave('unsuccessful check') if checks.any? { |c|
+              %w[FAILURE ERROR CANCELLED TIMED_OUT STALE SKIPPED NEUTRAL ACTION_REQUIRED].include?(c['conclusion'] || c['state'])
+            }
+            sleep 10
+          end
+          leave('checks or merge requirements not satisfied')
